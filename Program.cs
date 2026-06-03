@@ -95,14 +95,124 @@ namespace Wintermelon
             SDC_APPLY = 128
         }
 
+        // ---- CCD (Connecting and Configuring Displays) clone ----------------
+        // The SDC_TOPOLOGY_CLONE shortcut just replays a clone layout stored in
+        // the OS database; on recent Windows 11 builds it returns success but
+        // never applies. DisplaySwitch.exe works interactively but silently
+        // bails when launched from the lock (secure) desktop. So we build an
+        // explicit clone with the CCD path API and apply it with
+        // SetDisplayConfig — a pure kernel call that works even while locked.
+        [StructLayout(LayoutKind.Sequential)] private struct LUID { public uint Low; public int High; }
+        [StructLayout(LayoutKind.Sequential)] private struct CCD_SOURCE { public LUID adapterId; public uint id; public uint modeIdx; public uint statusFlags; }
+        [StructLayout(LayoutKind.Sequential)] private struct CCD_RATIONAL { public uint num; public uint den; }
+        [StructLayout(LayoutKind.Sequential)] private struct CCD_TARGET { public LUID adapterId; public uint id; public uint modeIdx; public uint outTech; public uint rotation; public uint scaling; public CCD_RATIONAL refresh; public uint scanline; public uint avail; public uint statusFlags; }
+        [StructLayout(LayoutKind.Sequential)] private struct CCD_PATH { public CCD_SOURCE src; public CCD_TARGET tgt; public uint flags; }
+        [StructLayout(LayoutKind.Sequential)] private struct CCD_MODE { public uint infoType; public uint id; public LUID adapterId; public ulong u0, u1, u2, u3, u4, u5; }
+
+        [DllImport("user32.dll")] private static extern int GetDisplayConfigBufferSizes(uint flags, out uint nPaths, out uint nModes);
+        [DllImport("user32.dll")] private static extern int QueryDisplayConfig(uint flags, ref uint nPaths, [Out] CCD_PATH[] paths, ref uint nModes, [Out] CCD_MODE[] modes, IntPtr topo);
+        [DllImport("user32.dll")] private static extern int SetDisplayConfig(uint nPaths, [In] CCD_PATH[] paths, uint nModes, [In] CCD_MODE[] modes, uint flags);
+
+        // Build a clone of the primary onto every active output. Returns true if
+        // SetDisplayConfig accepted the configuration (rc == 0).
+        private static bool CloneViaCCD()
+        {
+            const uint QDC_ONLY_ACTIVE = 2;
+            const uint PATH_ACTIVE = 1;
+            const uint IDX_INVALID = 0xffffffff;
+            const uint SDC_APPLY = 0x80;
+            const uint SDC_USE_SUPPLIED = 0x20;
+            const uint SDC_ALLOW_CHANGES = 0x400;
+            try
+            {
+                uint nP, nM;
+                if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE, out nP, out nM) != 0) return false;
+                var paths = new CCD_PATH[nP];
+                var modes = new CCD_MODE[nM];
+                if (QueryDisplayConfig(QDC_ONLY_ACTIVE, ref nP, paths, ref nM, modes, IntPtr.Zero) != 0) return false;
+
+                // The primary monitor's source-mode sits at desktop position (0,0).
+                // DISPLAYCONFIG_SOURCE_MODE union layout (after the 16-byte header):
+                //   u1 high 32 bits = position.x, u2 low 32 bits = position.y
+                LUID primAdapter = new LUID(); uint primId = 0; bool found = false;
+                for (int i = 0; i < nM; i++)
+                {
+                    if (modes[i].infoType == 1) // DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                    {
+                        int x = (int)(modes[i].u1 >> 32);
+                        int y = (int)(modes[i].u2 & 0xffffffff);
+                        if (x == 0 && y == 0) { primAdapter = modes[i].adapterId; primId = modes[i].id; found = true; }
+                    }
+                }
+                if (!found) return false;
+
+                // Point every active path at the primary source; invalidate the mode
+                // indices so the OS recomputes a valid clone arrangement.
+                for (int i = 0; i < nP; i++)
+                {
+                    if ((paths[i].flags & PATH_ACTIVE) == 0) continue;
+                    paths[i].src.adapterId = primAdapter;
+                    paths[i].src.id = primId;
+                    paths[i].src.modeIdx = IDX_INVALID;
+                    paths[i].tgt.modeIdx = IDX_INVALID;
+                }
+                int rc = SetDisplayConfig(nP, paths, 0, null, SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES);
+                Log("CloneViaCCD: primId=" + primId + " SetDisplayConfig rc=" + rc);
+                return rc == 0;
+            }
+            catch (Exception ex)
+            {
+                Log("CloneViaCCD threw: " + ex.Message);
+                return false;
+            }
+        }
+
+        // Drive the projection change via Windows' built-in DisplaySwitch.exe —
+        // the same mechanism the Win+P flyout uses. The legacy
+        // SetDisplayConfig(SDC_TOPOLOGY_*) path stopped applying on recent
+        // Windows 11 builds (the call returns success but the topology never
+        // changes), so we shell out to DisplaySwitch instead and fall back to
+        // SetDisplayConfig only if launching it fails.
+        private static bool RunDisplaySwitch(string mode)
+        {
+            try
+            {
+                string exe = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.System), "DisplaySwitch.exe");
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exe,
+                    Arguments = mode,        // "/clone" or "/extend"
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    p?.WaitForExit(5000);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log("DisplaySwitch " + mode + " failed: " + ex.Message);
+                return false;
+            }
+        }
+
         public static void CloneDisplays()
         {
-            SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, ((uint)SDC_FLAGS.SDC_APPLY | (uint)SDC_FLAGS.SDC_TOPOLOGY_CLONE));
+            // CCD first — pure API, works on the locked secure desktop.
+            if (CloneViaCCD()) return;
+            // Fallbacks (only reachable on the interactive desktop).
+            Log("CloneViaCCD did not apply; falling back to DisplaySwitch /clone");
+            if (!RunDisplaySwitch("/clone"))
+                SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, ((uint)SDC_FLAGS.SDC_APPLY | (uint)SDC_FLAGS.SDC_TOPOLOGY_CLONE));
         }
 
         public static void ExtendDisplays()
         {
-            SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, ((uint)SDC_FLAGS.SDC_APPLY | (uint)SDC_FLAGS.SDC_TOPOLOGY_EXTEND));
+            if (!RunDisplaySwitch("/extend"))
+                SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, ((uint)SDC_FLAGS.SDC_APPLY | (uint)SDC_FLAGS.SDC_TOPOLOGY_EXTEND));
         }
 
         public static void ExternalDisplay()
@@ -174,13 +284,31 @@ namespace Wintermelon
             }
         }
 
+        // Append a timestamped line to %LOCALAPPDATA%\Wintermelon\wintermelon.log.
+        // Lets us see what happened during a real (unobservable) lock/unlock event.
+        private static void Log(string message)
+        {
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Wintermelon");
+                Directory.CreateDirectory(dir);
+                File.AppendAllText(Path.Combine(dir, "wintermelon.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + message + Environment.NewLine);
+            }
+            catch { /* logging must never throw */ }
+        }
+
         static void Main(string[] args)
         {
             if (args.Length == 0)
             {
+                Log("invoked with no argument (expected: save | restore)");
                 // Usage: Wintermelon [save | restore]
                 return;
             }
+
+            Log("start: arg=" + args[0] + ", screens=" + Screen.AllScreens.Length);
 
             string appDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Wintermelon");
             if (!Directory.Exists(appDir))
@@ -248,11 +376,15 @@ namespace Wintermelon
                     File.AppendAllText(settingsFile, item + "\n");
                 }
 
+                Log("save: stored " + procSettings.Count + " windows; cloning primary onto all monitors");
                 CloneDisplays();
+                System.Threading.Thread.Sleep(600); // topology change applies asynchronously
+                Log("save: clone applied, screens now=" + Screen.AllScreens.Length);
             }
             // 'restore' --> extend displays, then restore windows
             else if (string.Equals(args[0], "restore", StringComparison.OrdinalIgnoreCase))
             {
+                Log("restore: extending displays via DisplaySwitch /extend");
                 ExtendDisplays();
 
                 if (!File.Exists(settingsFile))
